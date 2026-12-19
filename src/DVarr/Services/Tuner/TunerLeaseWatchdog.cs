@@ -1,3 +1,4 @@
+using DVarr.Data;
 using DVarr.Data.Entities;
 using DVarr.Services.Recording;
 
