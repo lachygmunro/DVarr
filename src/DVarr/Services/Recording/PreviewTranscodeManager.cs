@@ -378,6 +378,11 @@ public sealed class PreviewTranscodeManager : IAsyncDisposable
                 }
                 else { ctx.Response.StatusCode = 404; return; }
 
+                // Playlist CDNs invent hosts like sanc-12.example.com that are NXDOMAIN; same site as the
+                // Xtream host still answers on the original hostname.
+                upstream = AlignHost(upstream);
+                baseUri = new Uri(upstream);
+
                 var client = _http.CreateClient("preview");
                 using var resp = await OpenUpstreamAsync(client, upstream, ct);
                 if (resp.RequestMessage?.RequestUri is { } used)
@@ -452,6 +457,30 @@ public sealed class PreviewTranscodeManager : IAsyncDisposable
             return await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
         }
 
+        private string AlignHost(string url)
+        {
+            if (!Uri.TryCreate(url, UriKind.Absolute, out var dest)) return url;
+            if (!Uri.TryCreate(_origin, UriKind.Absolute, out var origin)) return url;
+            if (string.Equals(dest.Host, origin.Host, StringComparison.OrdinalIgnoreCase)) return url;
+            if (!SharesRegistrableDomain(dest.Host, origin.Host)) return url;
+            var b = new UriBuilder(dest) { Host = origin.Host };
+            if (origin.IsDefaultPort || origin.Port is 80 or 443)
+                b.Port = dest.Port is 80 or 443 ? -1 : dest.Port;
+            else
+                b.Port = origin.Port;
+            return b.Uri.ToString();
+        }
+
+        private static bool SharesRegistrableDomain(string a, string b)
+        {
+            static string Root(string h)
+            {
+                var p = h.Split('.', StringSplitOptions.RemoveEmptyEntries);
+                return p.Length < 2 ? h.ToLowerInvariant() : $"{p[^2]}.{p[^1]}".ToLowerInvariant();
+            }
+            return Root(a) == Root(b);
+        }
+
         private static string ToHttp(string httpsUrl)
         {
             var u = new Uri(httpsUrl);
@@ -489,7 +518,7 @@ public sealed class PreviewTranscodeManager : IAsyncDisposable
             return n - i >= 7 && buf[i] == (byte)'#' && buf[i + 1] == (byte)'E' && buf[i + 2] == (byte)'X' && buf[i + 3] == (byte)'T';
         }
 
-        private static string Rewrite(string body, Uri playlist, string prefix)
+        private string Rewrite(string body, Uri playlist, string prefix)
         {
             var sb = new StringBuilder();
             foreach (var raw in body.Split('\n'))
@@ -501,12 +530,12 @@ public sealed class PreviewTranscodeManager : IAsyncDisposable
                     sb.AppendLine(UriAttr.Replace(line, m =>
                     {
                         if (!Uri.TryCreate(playlist, m.Groups[1].Value, out var abs)) return m.Value;
-                        return $"URI=\"{prefix}/p?u={Uri.EscapeDataString(abs.AbsoluteUri)}\"";
+                        return $"URI=\"{prefix}/p?u={Uri.EscapeDataString(AlignHost(abs.AbsoluteUri))}\"";
                     }));
                     continue;
                 }
                 if (!Uri.TryCreate(playlist, line, out var dest)) { sb.AppendLine(line); continue; }
-                sb.AppendLine($"{prefix}/p?u={Uri.EscapeDataString(dest.AbsoluteUri)}");
+                sb.AppendLine($"{prefix}/p?u={Uri.EscapeDataString(AlignHost(dest.AbsoluteUri))}");
             }
             return sb.ToString();
         }
