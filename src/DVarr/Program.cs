@@ -101,11 +101,25 @@ builder.Services.AddHttpClient<TheSportsDbClient>()
     .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AutomaticDecompression = System.Net.DecompressionMethods.All });
 // Dedicated client for live-preview upstream: no timeout (a preview is an open-ended live stream).
 // HTTP/1.1: some IPTV CDNs reject HTTP/2 and ffmpeg's TLS fingerprint; this client is the fallback path.
+// Name-mismatch is allowed: panels often CNAME to a CDN cert (cdn.example) while the stream host differs.
 builder.Services.AddHttpClient("preview", c =>
 {
     c.Timeout = Timeout.InfiniteTimeSpan;
     c.DefaultRequestVersion = System.Net.HttpVersion.Version11;
     c.DefaultVersionPolicy = System.Net.Http.HttpVersionPolicy.RequestVersionOrLower;
+})
+.ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
+{
+    AutomaticDecompression = System.Net.DecompressionMethods.All,
+    ConnectTimeout = TimeSpan.FromSeconds(30),
+    SslOptions =
+    {
+        EnabledSslProtocols = System.Security.Authentication.SslProtocols.Tls12
+            | System.Security.Authentication.SslProtocols.Tls13,
+        RemoteCertificateValidationCallback = (_, _, _, errors) =>
+            errors is System.Net.Security.SslPolicyErrors.None
+                or System.Net.Security.SslPolicyErrors.RemoteCertificateNameMismatch,
+    },
 });
 
 builder.Services.AddHttpClient();

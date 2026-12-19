@@ -419,8 +419,9 @@ public sealed class PreviewTranscodeManager : IAsyncDisposable
             }
             catch (Exception ex)
             {
-                var msg = Regex.Replace(ex.Message, @"https?://\S+", "[url]");
-                _log.LogWarning("[PreviewTranscode] upstream proxy failed ({Type}): {Msg}", ex.GetType().Name, msg);
+                var msg = RedactUrl(ex.Message);
+                var inner = ex.InnerException is { } ie ? $"{ie.GetType().Name}: {RedactUrl(ie.Message)}" : "";
+                _log.LogWarning("[PreviewTranscode] upstream proxy failed ({Type}): {Msg} {Inner}", ex.GetType().Name, msg, inner);
                 try { ctx.Response.StatusCode = 502; } catch { }
             }
             finally
@@ -429,6 +430,8 @@ public sealed class PreviewTranscodeManager : IAsyncDisposable
                 try { ctx.Response.Close(); } catch { }
             }
         }
+
+        private static string RedactUrl(string s) => Regex.Replace(s, @"https?://\S+", "[url]");
 
         private static bool LooksLikeHls(byte[] buf, int n)
         {
