@@ -51,6 +51,15 @@ public static class ApiEndpoints
             return r.Ok ? Results.Json(r) : Results.Json(r, statusCode: 502);
         });
 
+        // Reclaim a slot left held by a dead preview/ffmpeg or a DB Active lease with no in-memory owner.
+        // Does not stop a live recording or an in-progress preview that still has a real owner.
+        app.MapPost("/api/sources/{id:int}/reclaim-slot", async (int id, DVarrDbContext db, TunerLeaseManager tuner, TunerLeaseWatchdog watchdog, CancellationToken ct) =>
+        {
+            if (await db.Sources.FindAsync(new object?[] { id }, ct) is null) return Results.NotFound();
+            var freed = await tuner.ReclaimOrphansAsync(watchdog.IsOwned, id, ct);
+            return Results.Json(new { ok = true, freed, slotFree = tuner.IsFree(id) });
+        });
+
         // Lightweight account refresh — auth ONLY (no channel/EPG pull), so it doesn't consume the credential's single
         // stream slot. Re-stamps the last-seen advisory fields (expiry, trial, status, connections, health) so the
         // Sources table's service-expiry can be updated cheaply without re-ingesting the full lineup.

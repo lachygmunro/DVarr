@@ -1151,12 +1151,14 @@ PAGES.sources = {
           <button class="ghost sm" onclick="syncEpg(${x.id},'${jsq(x.label)}')">EPG</button>
           <button class="ghost sm" onclick="refreshAccount(${x.id})" title="Refresh account status &amp; service expiry (auth only — no channel pull)">Refresh</button>
           <button class="ghost sm" onclick="openSourceModal(${x.id})">Edit</button>
+          ${x.slotFree ? '' : `<button class="ghost sm" onclick="reclaimSlot(${x.id},'${jsq(x.label)}')" title="Free the slot if a crashed preview or process is holding it">Free slot</button>`}
           <button class="danger sm" onclick="deleteSource(${x.id},'${jsq(x.label)}')">Del</button>
           ${kebab([
             { label: 'Ingest channels', fn: `ingest(${x.id},'${jsq(x.label)}')` },
             { label: 'Sync EPG', fn: `syncEpg(${x.id},'${jsq(x.label)}')` },
             { label: 'Refresh expiry', fn: `refreshAccount(${x.id})` },
             { label: 'Edit source', fn: `openSourceModal(${x.id})` },
+            ...(!x.slotFree ? [{ label: 'Free stuck slot', fn: `reclaimSlot(${x.id},'${jsq(x.label)}')` }] : []),
             { label: 'Delete source', fn: `deleteSource(${x.id},'${jsq(x.label)}')`, danger: true },
           ])}
         </td></tr>`).join('')}</tbody></table>`
@@ -2483,6 +2485,13 @@ async function deleteSource(id, label) {
   if (r.error) toast(r.error, 'err'); else { toast('Source deleted', 'ok'); render(); }
 }
 // Cheap account/expiry refresh — auth only, so it's safe to run any time (doesn't touch the single stream slot).
+async function reclaimSlot(id, label) {
+  if (!confirm(`Free the stream slot on “${label}” if nothing is actually using it?\nA live recording or preview that is still running is left alone.`)) return;
+  const r = await api.post(`/api/sources/${id}/reclaim-slot`);
+  if (r.error) toast(r.error, 'err');
+  else toast(r.freed ? `Freed ${r.freed} stuck slot${r.freed === 1 ? '' : 's'}` : (r.slotFree ? 'No stuck lease — slot is free' : 'Slot still in use by a live recording or preview'), r.freed ? 'ok' : '');
+  render();
+}
 async function refreshAccount(id) {
   toast('Refreshing account…');
   const r = await api.post(`/api/sources/${id}/refresh-account`);

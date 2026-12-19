@@ -93,6 +93,7 @@ public sealed class PreviewTranscodeManager : IAsyncDisposable
                     if (lease is null) { try { await Task.Delay(500, ct); } catch { } }
                 }
                 if (lease is null) return new PreviewResult(PreviewStatus.Busy, null);
+                _tuner.RegisterOwner(lease.Id, "preview-hls");
             }
 
             try
@@ -114,7 +115,15 @@ public sealed class PreviewTranscodeManager : IAsyncDisposable
                     {
                         if (SafeHasExited(ff)) break;
                         if (File.Exists(playlist) && Directory.EnumerateFiles(dir, "*.ts").Any()) { ready = true; break; }
-                        try { await Task.Delay(250, ct); } catch { break; }
+                        try { await Task.Delay(250, ct); }
+                        catch
+                        {
+                            // Caller aborted: kill this ffmpeg immediately so it cannot keep the provider connection
+                            // (and the slot) after we fall out of the start path.
+                            try { if (!SafeHasExited(ff)) ff.Kill(true); } catch { }
+                            try { ff.Dispose(); } catch { }
+                            throw;
+                        }
                     }
                     if (ready)
                     {
@@ -143,6 +152,10 @@ public sealed class PreviewTranscodeManager : IAsyncDisposable
         }
         finally { _startGate.Release(); }
     }
+
+    /// <summary>True when a live transcode session still holds this lease (ffmpeg has not exited).</summary>
+    public bool OwnsLease(int leaseId)
+        => _sessions.Values.Any(s => s.Lease is { } l && l.Id == leaseId && !SafeHasExited(s.Ff));
 
     /// <summary>Resolve a session file (playlist or segment), updating last-access. Null if no session / path escapes.</summary>
     public string? GetFilePath(int channelId, string file)

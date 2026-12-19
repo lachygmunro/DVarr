@@ -59,10 +59,11 @@ public static class PreviewEndpoints
                     });
                     return;
                 }
+                tuner.RegisterOwner(lease.Id, "preview-mpegts");
             }
 
-            // Primary release is the client closing the connection (RequestAborted). The 3h cap is a backstop so a
-            // crashed/forgotten tab eventually frees the credential's slot.
+            // Primary release is the client closing the connection (RequestAborted). Idle (no bytes for 5 min) and
+            // the 3h cap are backstops so a half-open proxy or forgotten tab can't pin the credential's slot.
             using var capCts = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted);
             capCts.CancelAfter(TimeSpan.FromHours(3));
             var ct = capCts.Token;
@@ -111,9 +112,20 @@ public static class PreviewEndpoints
                 ctx.Features.Get<IHttpResponseBodyFeature>()?.DisableBuffering();
 
                 await ctx.Response.Body.WriteAsync(first.AsMemory(0, n), ct);
-                await upstream.CopyToAsync(ctx.Response.Body, 64 * 1024, ct);
+
+                // Idle timeout applies only to the PROVIDER read. A slow/paused browser WriteAsync must not
+                // drop the slot — that still ends with RequestAborted or the 3h cap.
+                var buf = new byte[64 * 1024];
+                using var idleCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                while (true)
+                {
+                    idleCts.CancelAfter(TimeSpan.FromMinutes(5));
+                    var n2 = await upstream.ReadAsync(buf.AsMemory(0, buf.Length), idleCts.Token);
+                    if (n2 <= 0) break;
+                    await ctx.Response.Body.WriteAsync(buf.AsMemory(0, n2), ct);
+                }
             }
-            catch (OperationCanceledException) { /* client closed the player, or the safety cap elapsed */ }
+            catch (OperationCanceledException) { /* client closed the player, idle timeout, or the safety cap elapsed */ }
             catch (Exception ex)
             {
                 log.LogDebug(ex, "[Preview] stream error for channel {Id}", channelId);
@@ -123,7 +135,8 @@ public static class PreviewEndpoints
             }
             finally
             {
-                if (lease is not null) await tuner.ReleaseAsync(lease, CancellationToken.None);
+                if (lease is not null)
+                    await tuner.ReleaseAsync(lease, CancellationToken.None);
             }
         });
 

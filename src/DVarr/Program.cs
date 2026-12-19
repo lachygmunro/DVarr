@@ -64,6 +64,8 @@ builder.Services.AddSingleton<DVarr.Services.Recording.PreviewTranscodeManager>(
 builder.Services.AddSingleton<DVarr.Services.Media.LibraryPlaybackManager>();
 builder.Services.AddSingleton<DVarr.Services.Recording.RecordingPreviewManager>();
 builder.Services.AddHostedService<DVarr.Services.Recording.PreviewSweeper>();
+builder.Services.AddSingleton<TunerLeaseWatchdog>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<TunerLeaseWatchdog>());
 // The library reconciler is both injectable (on-demand scans from the API) and hosted (startup backfill + interval).
 builder.Services.AddSingleton<DVarr.Services.Media.LibraryScanService>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<DVarr.Services.Media.LibraryScanService>());
