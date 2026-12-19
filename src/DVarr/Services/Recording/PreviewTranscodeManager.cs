@@ -31,6 +31,7 @@ public sealed class PreviewTranscodeManager : IAsyncDisposable
     }
 
     private readonly ConcurrentDictionary<int, Session> _sessions = new();
+    private readonly ConcurrentDictionary<int, CancellationTokenSource> _mpegtsBySource = new();
     private readonly SemaphoreSlim _startGate = new(1, 1);
     private readonly FfmpegLocator _ffmpeg;
     private readonly TunerLeaseManager _tuner;
@@ -82,15 +83,16 @@ public sealed class PreviewTranscodeManager : IAsyncDisposable
                 url = needsLease ? xtream.StreamUrl(src, ch.StreamId) : ch.DirectUrl!;
             }
 
-            // Acquire the slot. Retry briefly: a just-closed mpegts preview on the same credential may still be
-            // releasing its lease when the client falls back to transcode.
+            // Acquire the slot. Drop any MPEG-TS preview on this login first (the browser falls back here on
+            // codec/HLS, and mpegts.js can leave the first request open). Retry briefly while it releases.
             TunerLease? lease = null;
             if (needsLease)
             {
-                for (var i = 0; i < 6 && lease is null; i++)
+                CancelMpegts(sourceId);
+                for (var i = 0; i < 8 && lease is null; i++)
                 {
                     lease = await _tuner.TryAcquireAsync(sourceId, LeasePurpose.Live, null, channelId, null, ct);
-                    if (lease is null) { try { await Task.Delay(500, ct); } catch { } }
+                    if (lease is null) { try { await Task.Delay(250, ct); } catch { } }
                 }
                 if (lease is null) return new PreviewResult(PreviewStatus.Busy, null);
                 _tuner.RegisterOwner(lease.Id, "preview-hls");
@@ -156,6 +158,42 @@ public sealed class PreviewTranscodeManager : IAsyncDisposable
     /// <summary>True when a live transcode session still holds this lease (ffmpeg has not exited).</summary>
     public bool OwnsLease(int leaseId)
         => _sessions.Values.Any(s => s.Lease is { } l && l.Id == leaseId && !SafeHasExited(s.Ff));
+
+    /// <summary>
+    /// Bind this MPEG-TS preview's cancel source to the credential. Cancels any previous MPEG-TS preview on
+    /// the same source so a reconnect or a second Watch click can take the single slot.
+    /// </summary>
+    public void AttachMpegts(int sourceId, CancellationTokenSource cts)
+    {
+        if (_mpegtsBySource.TryGetValue(sourceId, out var prev) && !ReferenceEquals(prev, cts))
+            try { prev.Cancel(); } catch { }
+        _mpegtsBySource[sourceId] = cts;
+    }
+
+    public void DetachMpegts(int sourceId, CancellationTokenSource cts)
+    {
+        if (_mpegtsBySource.TryGetValue(sourceId, out var cur) && ReferenceEquals(cur, cts))
+            _mpegtsBySource.TryRemove(sourceId, out _);
+    }
+
+    public void CancelMpegts(int sourceId)
+    {
+        if (_mpegtsBySource.TryRemove(sourceId, out var prev))
+            try { prev.Cancel(); } catch { }
+    }
+
+    public async Task StopHlsForSourceAsync(int sourceId)
+    {
+        foreach (var id in _sessions.Where(kv => kv.Value.SourceId == sourceId).Select(kv => kv.Key).ToList())
+            await KillAsync(id);
+    }
+
+    /// <summary>Drop every live preview (MPEG-TS proxy and HLS ffmpeg) on this login. Does not stop recordings.</summary>
+    public async Task StopLivePreviewsAsync(int sourceId)
+    {
+        CancelMpegts(sourceId);
+        await StopHlsForSourceAsync(sourceId);
+    }
 
     /// <summary>Resolve a session file (playlist or segment), updating last-access. Null if no session / path escapes.</summary>
     public string? GetFilePath(int channelId, string file)

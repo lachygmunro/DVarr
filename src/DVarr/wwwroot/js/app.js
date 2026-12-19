@@ -2074,22 +2074,27 @@ function startPreview(channelId) {
   // ("Failed to parse URL from /api/preview/…") — which silently broke every preview.
   // Buffering: keep an IO stash + DON'T chase the live edge — latency-chasing with no stash underruns on the
   // smallest jitter, which is the "plays 1s then buffers" choppiness. Trade a few seconds of latency for smoothness.
+  // Worker fetch often does not abort on destroy() and can open a second request while the first still holds
+  // the login's one slot (the player then reports 409 busy). Absolute URL is enough without the worker.
   _player = mpegts.createPlayer({ type: 'mpegts', isLive: true, url: `${location.origin}/api/preview/${channelId}.ts` },
-    { enableWorker: true, enableStashBuffer: true, stashInitialSize: 512 * 1024, liveBufferLatencyChasing: false, lazyLoad: false });
+    { enableWorker: false, enableStashBuffer: true, stashInitialSize: 512 * 1024, liveBufferLatencyChasing: false, lazyLoad: false });
   _player.attachMediaElement(video);
   _player.on(mpegts.Events.ERROR, (type, detail, info) => {
     if (type === mpegts.ErrorTypes.MEDIA_ERROR) { startHls(channelId); return; } // codec not browser-playable → transcode
-    // 415 = the source serves HLS, so there is no raw .ts to proxy — take the transcoded path (which reads the
-    // provider's .m3u8 natively). Same ladder as a codec failure, just decided server-side up front.
-    if (info && info.code === 415) { startHls(channelId); return; }
-    const busy = info && (info.code === 409 || /conflict/i.test(info.msg || ''));
-    // The preview proxy passes the PROVIDER's status through (e.g. 403/458/512), so show the number the
-    // provider actually answered with instead of the player library's opaque error name.
     const code = info && info.code > 0 ? info.code : null;
-    const hint = code && code !== 404 ? `the provider answered <b>${code}</b> for this stream` : `it may be offline`;
-    msg.innerHTML = busy
-      ? `<span style="color:var(--warn)">This source's single stream is busy</span> — a recording or another preview is using it. Close that and retry.`
-      : `<span style="color:var(--warn)">Couldn't reach this channel</span> — ${hint}. <span class="muted">[${esc(code || detail || type)}]</span>`;
+    const msgText = (info && info.msg) || '';
+    // 415 = HLS playlist (or we sniffed one). mpegts.js often reports a parse Exception with code -1 instead.
+    if (code === 415 || (!code && /exception/i.test(String(detail || '')))) { startHls(channelId); return; }
+    const busy = code === 409 || /conflict/i.test(msgText);
+    if (busy) {
+      msg.innerHTML = `<span style="color:var(--warn)">This source's single stream is busy</span> — a recording or another preview is using it. Close that and retry.`;
+      return;
+    }
+    if (code === 401) { location.replace('/login.html'); return; }
+    // 5xx / opaque network errors: transcode can still play HEVC/HLS the raw proxy cannot.
+    if (!code || code >= 500) { startHls(channelId); return; }
+    const hint = code !== 404 ? `the provider answered <b>${code}</b> for this stream` : `it may be offline`;
+    msg.innerHTML = `<span style="color:var(--warn)">Couldn't reach this channel</span> — ${hint}. <span class="muted">[${esc(code || detail || type)}]</span>`;
   });
   _player.load();
   video.play().catch(() => { });
@@ -2486,7 +2491,7 @@ async function deleteSource(id, label) {
 }
 // Cheap account/expiry refresh — auth only, so it's safe to run any time (doesn't touch the single stream slot).
 async function reclaimSlot(id, label) {
-  if (!confirm(`Free the stream slot on “${label}” if nothing is actually using it?\nA live recording or preview that is still running is left alone.`)) return;
+  if (!confirm(`Free the stream slot on “${label}”?\nThis closes a stuck live preview. A live recording is left running.`)) return;
   const r = await api.post(`/api/sources/${id}/reclaim-slot`);
   if (r.error) toast(r.error, 'err');
   else toast(r.freed ? `Freed ${r.freed} stuck slot${r.freed === 1 ? '' : 's'}` : (r.slotFree ? 'No stuck lease — slot is free' : 'Slot still in use by a live recording or preview'), r.freed ? 'ok' : '');

@@ -51,11 +51,14 @@ public static class ApiEndpoints
             return r.Ok ? Results.Json(r) : Results.Json(r, statusCode: 502);
         });
 
-        // Reclaim a slot left held by a dead preview/ffmpeg or a DB Active lease with no in-memory owner.
-        // Does not stop a live recording or an in-progress preview that still has a real owner.
-        app.MapPost("/api/sources/{id:int}/reclaim-slot", async (int id, DVarrDbContext db, TunerLeaseManager tuner, TunerLeaseWatchdog watchdog, CancellationToken ct) =>
+        // Drop live previews on this login, then reclaim any remaining orphan lease. A live recording is left alone.
+        app.MapPost("/api/sources/{id:int}/reclaim-slot", async (int id, DVarrDbContext db, TunerLeaseManager tuner,
+            TunerLeaseWatchdog watchdog, PreviewTranscodeManager preview, CancellationToken ct) =>
         {
             if (await db.Sources.FindAsync(new object?[] { id }, ct) is null) return Results.NotFound();
+            await preview.StopLivePreviewsAsync(id);
+            for (var i = 0; i < 8 && !tuner.IsFree(id); i++)
+                await Task.Delay(100, ct);
             var freed = await tuner.ReclaimOrphansAsync(watchdog.IsOwned, id, ct);
             return Results.Json(new { ok = true, freed, slotFree = tuner.IsFree(id) });
         });

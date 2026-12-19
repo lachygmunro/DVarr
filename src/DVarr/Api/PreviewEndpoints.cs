@@ -18,7 +18,8 @@ public static class PreviewEndpoints
     public static void MapPreviewApi(this WebApplication app)
     {
         app.MapGet("/api/preview/{channelId:int}.ts", async (int channelId, HttpContext ctx,
-            DVarrDbContext db, XtreamClient xtream, TunerLeaseManager tuner, IHttpClientFactory httpFactory, ILoggerFactory lf) =>
+            DVarrDbContext db, XtreamClient xtream, TunerLeaseManager tuner,
+            DVarr.Services.Recording.PreviewTranscodeManager previewMgr, IHttpClientFactory httpFactory, ILoggerFactory lf) =>
         {
             var log = lf.CreateLogger("Preview");
             var ch = await db.Channels.FindAsync(channelId);
@@ -46,11 +47,25 @@ public static class PreviewEndpoints
             var needsLease = string.IsNullOrWhiteSpace(directUrl); // a provider stream uses the 1 slot; a DirectUrl/test channel does not
 
             TunerLease? lease = null;
+            // Primary release is the client closing the connection (RequestAborted). Idle (no bytes for 5 min) and
+            // the 3h cap are backstops so a half-open proxy or forgotten tab can't pin the credential's slot.
+            using var capCts = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted);
+            capCts.CancelAfter(TimeSpan.FromHours(3));
+            var ct = capCts.Token;
             if (needsLease)
             {
-                lease = await tuner.TryAcquireAsync(src.Id, LeasePurpose.Live, null, ch.Id, ch.StreamId, ctx.RequestAborted);
+                // Take over an existing live preview on this login (mpegts reconnect, leftover HLS ffmpeg,
+                // or Watch on another channel). A recording still wins — that stays 409.
+                previewMgr.AttachMpegts(src.Id, capCts);
+                await previewMgr.StopHlsForSourceAsync(src.Id);
+                for (var i = 0; i < 8 && lease is null; i++)
+                {
+                    lease = await tuner.TryAcquireAsync(src.Id, LeasePurpose.Live, null, ch.Id, ch.StreamId, ct);
+                    if (lease is null) { try { await Task.Delay(250, ct); } catch { } }
+                }
                 if (lease is null)
                 {
+                    previewMgr.DetachMpegts(src.Id, capCts);
                     ctx.Response.StatusCode = 409;
                     await ctx.Response.WriteAsJsonAsync(new
                     {
@@ -61,12 +76,6 @@ public static class PreviewEndpoints
                 }
                 tuner.RegisterOwner(lease.Id, "preview-mpegts");
             }
-
-            // Primary release is the client closing the connection (RequestAborted). Idle (no bytes for 5 min) and
-            // the 3h cap are backstops so a half-open proxy or forgotten tab can't pin the credential's slot.
-            using var capCts = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted);
-            capCts.CancelAfter(TimeSpan.FromHours(3));
-            var ct = capCts.Token;
 
             var client = httpFactory.CreateClient("preview");
             try
@@ -105,6 +114,22 @@ public static class PreviewEndpoints
                     return;
                 }
 
+                // mpegts.js throws a generic "Exception" (no HTTP status) if we 200 a playlist or JSON as video/mp2t.
+                // 415 sends the client to the transcoded preview, which can ingest HLS natively.
+                if (LooksLikeHls(first, n))
+                {
+                    ctx.Response.StatusCode = StatusCodes.Status415UnsupportedMediaType;
+                    await ctx.Response.WriteAsJsonAsync(new { error = "hls_source", message = "this source streams HLS — use the transcoded preview" });
+                    return;
+                }
+                if (LooksLikeTextError(first, n))
+                {
+                    ctx.Response.StatusCode = 502;
+                    log.LogInformation("[Preview] upstream sent a text/JSON error instead of MPEG-TS for channel {Id}", channelId);
+                    await ctx.Response.WriteAsJsonAsync(new { error = "upstream", message = "the provider did not return a video stream" });
+                    return;
+                }
+
                 ctx.Response.StatusCode = 200;
                 ctx.Response.Headers.ContentType = "video/mp2t";
                 ctx.Response.Headers.CacheControl = "no-store";
@@ -135,6 +160,7 @@ public static class PreviewEndpoints
             }
             finally
             {
+                previewMgr.DetachMpegts(src.Id, capCts);
                 if (lease is not null)
                     await tuner.ReleaseAsync(lease, CancellationToken.None);
             }
@@ -168,5 +194,29 @@ public static class PreviewEndpoints
             var ctype = seg.EndsWith(".m3u8", StringComparison.OrdinalIgnoreCase) ? "application/vnd.apple.mpegurl" : "video/mp2t";
             return Results.File(path, ctype);
         });
+    }
+
+    private static bool LooksLikeHls(byte[] buf, int n)
+    {
+        var i = SkipUtf8BomAndWs(buf, n);
+        if (n - i < 7) return false;
+        // #EXTM3U / #EXTINF
+        return buf[i] == (byte)'#' && buf[i + 1] == (byte)'E' && buf[i + 2] == (byte)'X' && buf[i + 3] == (byte)'T';
+    }
+
+    private static bool LooksLikeTextError(byte[] buf, int n)
+    {
+        var i = SkipUtf8BomAndWs(buf, n);
+        if (i >= n) return false;
+        var c = buf[i];
+        return c is (byte)'{' or (byte)'[' or (byte)'<' ; // JSON or HTML error page
+    }
+
+    private static int SkipUtf8BomAndWs(byte[] buf, int n)
+    {
+        var i = 0;
+        if (n >= 3 && buf[0] == 0xEF && buf[1] == 0xBB && buf[2] == 0xBF) i = 3;
+        while (i < n && buf[i] is 0x09 or 0x0A or 0x0D or 0x20) i++;
+        return i;
     }
 }
