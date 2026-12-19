@@ -2107,12 +2107,21 @@ function startHls(channelId) {
   msg.textContent = 'Transcoding this channel for your browser… (a few seconds)';
   const url = `/api/preview/${channelId}/hls/index.m3u8`;
   if (window.Hls && Hls.isSupported()) {
-    _hls = new Hls({ liveSyncDurationCount: 3, manifestLoadingMaxRetry: 8, manifestLoadingRetryDelay: 1000, levelLoadingMaxRetry: 8 });
+    _hls = new Hls({ liveSyncDurationCount: 3, manifestLoadingTimeOut: 45000, manifestLoadingMaxRetry: 6, manifestLoadingRetryDelay: 2000, levelLoadingMaxRetry: 8 });
     _hls.loadSource(url);
     _hls.attachMedia(video);
     _hls.on(Hls.Events.MANIFEST_PARSED, () => { video.play().catch(() => { }); msg.textContent = 'Live (transcoded for your browser). Tap the video for volume / fullscreen.'; });
-    _hls.on(Hls.Events.ERROR, (e, data) => {
-      if (data && data.fatal) msg.innerHTML = `<span style="color:var(--warn)">Couldn't play this channel</span> — it may be offline, or the source's single stream is busy. <span class="muted">[${esc(data.type || '')}]</span>`;
+    _hls.on(Hls.Events.ERROR, async (e, data) => {
+      if (!data || !data.fatal) return;
+      let extra = data.details || data.type || '';
+      try {
+        const r = await fetch(url, { credentials: 'same-origin' });
+        if (!r.ok) {
+          const j = await r.json().catch(() => ({}));
+          extra = j.message || j.error || String(r.status);
+        }
+      } catch { }
+      msg.innerHTML = `<span style="color:var(--warn)">Couldn't play this channel</span> — transcode did not start (channel offline, codec, or the login's stream is busy). <span class="muted">[${esc(extra)}]</span>`;
     });
   } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
     video.src = url; video.play().catch(() => { }); msg.textContent = 'Live (transcoded).';

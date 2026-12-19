@@ -56,7 +56,9 @@ public sealed class PreviewTranscodeManager : IAsyncDisposable
             return new PreviewResult(PreviewStatus.Ok, Path.Combine(live.Dir, "index.m3u8"));
         }
 
-        await _startGate.WaitAsync(ct);
+        // Do not use the playlist GET's CancellationToken for start: hls.js aborts at ~10s and would
+        // kill ffmpeg before the first segment exists. A later retry then finds this session.
+        await _startGate.WaitAsync(CancellationToken.None);
         try
         {
             // Re-check after acquiring the gate (another request may have started it).
@@ -72,9 +74,9 @@ public sealed class PreviewTranscodeManager : IAsyncDisposable
             {
                 var db = scope.ServiceProvider.GetRequiredService<DVarrDbContext>();
                 var xtream = scope.ServiceProvider.GetRequiredService<XtreamClient>();
-                var ch = await db.Channels.FindAsync(new object?[] { channelId }, ct);
+                var ch = await db.Channels.FindAsync(new object?[] { channelId }, CancellationToken.None);
                 if (ch is null) return new PreviewResult(PreviewStatus.NotFound, null);
-                var src = await db.Sources.FindAsync(new object?[] { ch.SourceId }, ct);
+                var src = await db.Sources.FindAsync(new object?[] { ch.SourceId }, CancellationToken.None);
                 if (src is null) return new PreviewResult(PreviewStatus.NotFound, null);
                 if (!src.Enabled) return new PreviewResult(PreviewStatus.Disabled, null);
                 sourceId = src.Id;
@@ -91,8 +93,8 @@ public sealed class PreviewTranscodeManager : IAsyncDisposable
                 CancelMpegts(sourceId);
                 for (var i = 0; i < 8 && lease is null; i++)
                 {
-                    lease = await _tuner.TryAcquireAsync(sourceId, LeasePurpose.Live, null, channelId, null, ct);
-                    if (lease is null) { try { await Task.Delay(250, ct); } catch { } }
+                    lease = await _tuner.TryAcquireAsync(sourceId, LeasePurpose.Live, null, channelId, null, CancellationToken.None);
+                    if (lease is null) await Task.Delay(250);
                 }
                 if (lease is null) return new PreviewResult(PreviewStatus.Busy, null);
                 _tuner.RegisterOwner(lease.Id, "preview-hls");
@@ -109,23 +111,15 @@ public sealed class PreviewTranscodeManager : IAsyncDisposable
                 foreach (var useNvenc in (_gpu ? new[] { true, false } : new[] { false }))
                 {
                     foreach (var f in Directory.EnumerateFiles(dir)) { try { File.Delete(f); } catch { } }
-                    var ff = StartFfmpeg(url, ua, dir, useNvenc);
+                    var (ff, errLines) = StartFfmpeg(url, ua, dir, useNvenc);
 
-                    // Wait for the playlist + first segment to materialise (or ffmpeg to die).
+                    // Wait for the playlist + first segment (HEVC CPU transcode often needs >10s).
                     var ready = false;
-                    for (var i = 0; i < 60; i++)
+                    for (var i = 0; i < 120; i++)
                     {
                         if (SafeHasExited(ff)) break;
                         if (File.Exists(playlist) && Directory.EnumerateFiles(dir, "*.ts").Any()) { ready = true; break; }
-                        try { await Task.Delay(250, ct); }
-                        catch
-                        {
-                            // Caller aborted: kill this ffmpeg immediately so it cannot keep the provider connection
-                            // (and the slot) after we fall out of the start path.
-                            try { if (!SafeHasExited(ff)) ff.Kill(true); } catch { }
-                            try { ff.Dispose(); } catch { }
-                            throw;
-                        }
+                        await Task.Delay(250);
                     }
                     if (ready)
                     {
@@ -136,7 +130,9 @@ public sealed class PreviewTranscodeManager : IAsyncDisposable
                         return new PreviewResult(PreviewStatus.Ok, playlist);
                     }
 
-                    // This attempt failed: kill its ffmpeg and try the next encoder (GPU → CPU).
+                    var errTail = string.Join(" | ", errLines.TakeLast(8));
+                    _log.LogWarning("[PreviewTranscode] start did not produce a playlist for channel {Id} ({Where}); ffmpeg: {Err}",
+                        channelId, useNvenc ? "NVENC" : "libx264", string.IsNullOrEmpty(errTail) ? "(no stderr)" : errTail);
                     try { if (!SafeHasExited(ff)) ff.Kill(true); } catch { }
                     try { ff.Dispose(); } catch { }
                     if (useNvenc) _log.LogWarning("[PreviewTranscode] NVENC start failed for channel {Id}; falling back to CPU (libx264)", channelId);
@@ -207,7 +203,7 @@ public sealed class PreviewTranscodeManager : IAsyncDisposable
         return File.Exists(full) ? full : null;
     }
 
-    private Process StartFfmpeg(string url, string? userAgent, string dir, bool useNvenc)
+    private (Process Ff, ConcurrentQueue<string> Err) StartFfmpeg(string url, string? userAgent, string dir, bool useNvenc)
     {
         var psi = new ProcessStartInfo(_ffmpeg.Ffmpeg) { RedirectStandardError = true, RedirectStandardOutput = true, UseShellExecute = false, CreateNoWindow = true };
         var args = new List<string> { "-hide_banner", "-loglevel", "error" };
@@ -216,7 +212,10 @@ public sealed class PreviewTranscodeManager : IAsyncDisposable
         args.Add(string.IsNullOrWhiteSpace(userAgent) ? DVarr.Services.Ingest.XtreamClient.DefaultUserAgent : userAgent!);
         // GPU path: decode on NVDEC and keep frames in CUDA memory so scale + encode also run on the GPU.
         if (useNvenc) args.AddRange(new[] { "-hwaccel", "cuda", "-hwaccel_output_format", "cuda" });
-        args.AddRange(new[] { "-fflags", "+genpts", "-i", url, "-map", "0:v:0", "-map", "0:a:0?" });
+        var hls = url.Contains(".m3u8", StringComparison.OrdinalIgnoreCase);
+        if (hls)
+            args.AddRange(new[] { "-protocol_whitelist", "file,http,https,tcp,tls,crypto", "-allowed_extensions", "ALL", "-live_start_index", "-1" });
+        args.AddRange(new[] { "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "2", "-fflags", "+genpts", "-analyzeduration", "5000000", "-probesize", "5000000", "-i", url, "-map", "0:v:0", "-map", "0:a:0?" });
         // Always transcode (we can't probe codecs without a 2nd provider connection): 720p H.264 + stereo AAC plays
         // in every browser. Video on the GPU when available, else libx264.
         if (useNvenc)
@@ -243,9 +242,21 @@ public sealed class PreviewTranscodeManager : IAsyncDisposable
         });
         foreach (var a in args) psi.ArgumentList.Add(a);
         var p = Process.Start(psi)!;
-        _ = Task.Run(async () => { try { while (await p.StandardError.ReadLineAsync() is { } _) { } } catch { } });
+        var err = new ConcurrentQueue<string>();
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                while (await p.StandardError.ReadLineAsync() is { } line)
+                {
+                    while (err.Count > 40) err.TryDequeue(out _);
+                    err.Enqueue(line);
+                }
+            }
+            catch { }
+        });
         _ = Task.Run(async () => { try { while (await p.StandardOutput.ReadLineAsync() is { } _) { } } catch { } });
-        return p;
+        return (p, err);
     }
 
     /// <summary>Reclaim sessions with no recent access (closed/forgotten player) — frees the credential's slot.</summary>
