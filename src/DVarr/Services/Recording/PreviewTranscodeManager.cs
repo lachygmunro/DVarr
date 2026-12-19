@@ -1,5 +1,9 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using System.Text.RegularExpressions;
 using DVarr.Data;
 using DVarr.Data.Entities;
 using DVarr.Infrastructure;
@@ -28,6 +32,7 @@ public sealed class PreviewTranscodeManager : IAsyncDisposable
         public string Dir = "";
         public int SourceId;
         public long LastAccessUtc;
+        public UpstreamProxy? Proxy;
     }
 
     private readonly ConcurrentDictionary<int, Session> _sessions = new();
@@ -37,6 +42,7 @@ public sealed class PreviewTranscodeManager : IAsyncDisposable
     private readonly TunerLeaseManager _tuner;
     private readonly RuntimePaths _paths;
     private readonly IServiceScopeFactory _scopes;
+    private readonly IHttpClientFactory _http;
     private readonly ILogger<PreviewTranscodeManager> _log;
 
     // Transcode on the GPU (NVDEC decode + scale_cuda + NVENC encode) when an NVIDIA device is present in the
@@ -45,8 +51,8 @@ public sealed class PreviewTranscodeManager : IAsyncDisposable
     private readonly bool _gpu = OperatingSystem.IsLinux() && File.Exists("/dev/nvidia0");
 
     public PreviewTranscodeManager(FfmpegLocator ffmpeg, TunerLeaseManager tuner, RuntimePaths paths,
-        IServiceScopeFactory scopes, ILogger<PreviewTranscodeManager> log)
-    { _ffmpeg = ffmpeg; _tuner = tuner; _paths = paths; _scopes = scopes; _log = log; }
+        IServiceScopeFactory scopes, IHttpClientFactory http, ILogger<PreviewTranscodeManager> log)
+    { _ffmpeg = ffmpeg; _tuner = tuner; _paths = paths; _scopes = scopes; _http = http; _log = log; }
 
     public async Task<PreviewResult> EnsureAsync(int channelId, CancellationToken ct)
     {
@@ -111,7 +117,11 @@ public sealed class PreviewTranscodeManager : IAsyncDisposable
                 foreach (var useNvenc in (_gpu ? new[] { true, false } : new[] { false }))
                 {
                     foreach (var f in Directory.EnumerateFiles(dir)) { try { File.Delete(f); } catch { } }
-                    var (ff, errLines) = StartFfmpeg(url, ua, dir, useNvenc);
+                    // ffmpeg's OpenSSL is rejected by some CDNs (tlsv1 alert internal error). Fetch with
+                    // HttpClient (same stack as the MPEG-TS preview proxy) and only hand ffmpeg localhost HTTP.
+                    var proxy = new UpstreamProxy(_http, url, ua, _log);
+                    proxy.Start();
+                    var (ff, errLines) = StartFfmpeg(proxy.InputUrl, ua, dir, useNvenc);
 
                     // Wait for the playlist + first segment (HEVC CPU transcode often needs >10s).
                     var ready = false;
@@ -123,7 +133,7 @@ public sealed class PreviewTranscodeManager : IAsyncDisposable
                     }
                     if (ready)
                     {
-                        var session = new Session { Ff = ff, Lease = lease, Dir = dir, SourceId = sourceId, LastAccessUtc = EpochTime.Now() };
+                        var session = new Session { Ff = ff, Lease = lease, Dir = dir, SourceId = sourceId, LastAccessUtc = EpochTime.Now(), Proxy = proxy };
                         _sessions[channelId] = session;
                         lease = null; // ownership transferred to the session; the catch below must not double-release it
                         _log.LogInformation("[PreviewTranscode] channel {Id} transcoding on {Where}", channelId, useNvenc ? "GPU (NVENC)" : "CPU (libx264)");
@@ -135,6 +145,7 @@ public sealed class PreviewTranscodeManager : IAsyncDisposable
                         channelId, useNvenc ? "NVENC" : "libx264", string.IsNullOrEmpty(errTail) ? "(no stderr)" : errTail);
                     try { if (!SafeHasExited(ff)) ff.Kill(true); } catch { }
                     try { ff.Dispose(); } catch { }
+                    proxy.Dispose();
                     if (useNvenc) _log.LogWarning("[PreviewTranscode] NVENC start failed for channel {Id}; falling back to CPU (libx264)", channelId);
                 }
 
@@ -212,10 +223,8 @@ public sealed class PreviewTranscodeManager : IAsyncDisposable
         args.Add(string.IsNullOrWhiteSpace(userAgent) ? DVarr.Services.Ingest.XtreamClient.DefaultUserAgent : userAgent!);
         // GPU path: decode on NVDEC and keep frames in CUDA memory so scale + encode also run on the GPU.
         if (useNvenc) args.AddRange(new[] { "-hwaccel", "cuda", "-hwaccel_output_format", "cuda" });
-        var hls = url.Contains(".m3u8", StringComparison.OrdinalIgnoreCase);
-        if (hls)
-            args.AddRange(new[] { "-protocol_whitelist", "file,http,https,tcp,tls,crypto", "-allowed_extensions", "ALL", "-live_start_index", "-1" });
-        args.AddRange(new[] { "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "2", "-fflags", "+genpts", "-analyzeduration", "5000000", "-probesize", "5000000", "-i", url, "-map", "0:v:0", "-map", "0:a:0?" });
+        // Input is always loopback HTTP (UpstreamProxy). ffmpeg must not open the provider over TLS itself.
+        args.AddRange(new[] { "-protocol_whitelist", "file,http,tcp,crypto", "-allowed_extensions", "ALL", "-fflags", "+genpts", "-analyzeduration", "5000000", "-probesize", "5000000", "-i", url, "-map", "0:v:0", "-map", "0:a:0?" });
         // Always transcode (we can't probe codecs without a 2nd provider connection): 720p H.264 + stereo AAC plays
         // in every browser. Video on the GPU when available, else libx264.
         if (useNvenc)
@@ -282,6 +291,7 @@ public sealed class PreviewTranscodeManager : IAsyncDisposable
         if (!_sessions.TryRemove(channelId, out var s)) return;
         try { if (!SafeHasExited(s.Ff)) s.Ff.Kill(true); } catch { }
         try { s.Ff.Dispose(); } catch { }
+        try { s.Proxy?.Dispose(); } catch { }
         if (s.Lease is not null)
             try { await _tuner.ReleaseAsync(s.Lease, CancellationToken.None); }
             catch (Exception ex) { _log.LogWarning(ex, "[PreviewTranscode] lease release failed for channel {Id}", channelId); }
@@ -294,6 +304,163 @@ public sealed class PreviewTranscodeManager : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         foreach (var id in _sessions.Keys.ToList()) await KillAsync(id);
+    }
+
+    /// <summary>
+    /// ffmpeg talks only to this loopback HTTP server. Provider fetches use SocketsHttpHandler (same as the
+    /// MPEG-TS preview proxy), which these CDNs accept; ffmpeg's OpenSSL client hello is often rejected
+    /// with tlsv1 alert internal error.
+    /// </summary>
+    internal sealed class UpstreamProxy : IDisposable
+    {
+        private static readonly Regex UriAttr = new(@"URI=""([^""]+)""", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private readonly IHttpClientFactory _http;
+        private readonly string _origin;
+        private readonly string _ua;
+        private readonly ILogger _log;
+        private HttpListener? _listener;
+        private CancellationTokenSource? _cts;
+        public string InputUrl { get; private set; } = "";
+
+        public UpstreamProxy(IHttpClientFactory http, string origin, string? ua, ILogger log)
+        {
+            _http = http;
+            _origin = origin;
+            _ua = string.IsNullOrWhiteSpace(ua) ? XtreamClient.DefaultUserAgent : ua!;
+            _log = log;
+        }
+
+        public void Start()
+        {
+            var bind = new TcpListener(IPAddress.Loopback, 0);
+            bind.Start();
+            var port = ((IPEndPoint)bind.LocalEndpoint).Port;
+            bind.Stop();
+            _listener = new HttpListener();
+            _listener.Prefixes.Add($"http://127.0.0.1:{port}/");
+            _listener.Start();
+            InputUrl = $"http://127.0.0.1:{port}/in";
+            _cts = new CancellationTokenSource();
+            _ = Task.Run(() => AcceptLoop(_cts.Token));
+        }
+
+        private async Task AcceptLoop(CancellationToken ct)
+        {
+            while (!ct.IsCancellationRequested && _listener is { IsListening: true })
+            {
+                HttpListenerContext ctx;
+                try { ctx = await _listener.GetContextAsync(); }
+                catch { break; }
+                _ = Handle(ctx, ct);
+            }
+        }
+
+        private async Task Handle(HttpListenerContext ctx, CancellationToken ct)
+        {
+            try
+            {
+                var path = ctx.Request.Url?.AbsolutePath ?? "/";
+                string upstream;
+                Uri baseUri;
+                if (path.Equals("/in", StringComparison.OrdinalIgnoreCase))
+                {
+                    upstream = _origin;
+                    baseUri = new Uri(_origin);
+                }
+                else if (path.Equals("/p", StringComparison.OrdinalIgnoreCase))
+                {
+                    var u = ctx.Request.QueryString["u"];
+                    if (string.IsNullOrEmpty(u)) { ctx.Response.StatusCode = 400; return; }
+                    upstream = u;
+                    baseUri = new Uri(upstream);
+                }
+                else { ctx.Response.StatusCode = 404; return; }
+
+                var client = _http.CreateClient("preview");
+                using var req = new HttpRequestMessage(HttpMethod.Get, upstream);
+                req.Headers.TryAddWithoutValidation("User-Agent", _ua);
+                using var resp = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
+                if (!resp.IsSuccessStatusCode)
+                {
+                    ctx.Response.StatusCode = (int)resp.StatusCode;
+                    return;
+                }
+                var ctype = resp.Content.Headers.ContentType?.MediaType ?? "";
+                await using var src = await resp.Content.ReadAsStreamAsync(ct);
+                var peek = new byte[4096];
+                var n = await src.ReadAsync(peek.AsMemory(0, peek.Length), ct);
+                var playlist = LooksLikeHls(peek, n)
+                    || ctype.Contains("mpegurl", StringComparison.OrdinalIgnoreCase)
+                    || ctype.Contains("m3u8", StringComparison.OrdinalIgnoreCase);
+                if (playlist)
+                {
+                    using var ms = new MemoryStream();
+                    await ms.WriteAsync(peek.AsMemory(0, n), ct);
+                    await src.CopyToAsync(ms, ct);
+                    var text = Encoding.UTF8.GetString(ms.ToArray());
+                    var prefix = $"http://127.0.0.1:{new Uri(InputUrl).Port}";
+                    var rewritten = Rewrite(text, baseUri, prefix);
+                    var bytes = Encoding.UTF8.GetBytes(rewritten);
+                    ctx.Response.StatusCode = 200;
+                    ctx.Response.ContentType = "application/vnd.apple.mpegurl";
+                    ctx.Response.ContentLength64 = bytes.Length;
+                    await ctx.Response.OutputStream.WriteAsync(bytes, ct);
+                    return;
+                }
+                ctx.Response.StatusCode = 200;
+                ctx.Response.ContentType = string.IsNullOrEmpty(ctype) ? "video/mp2t" : ctype;
+                await ctx.Response.OutputStream.WriteAsync(peek.AsMemory(0, n), ct);
+                await src.CopyToAsync(ctx.Response.OutputStream, ct);
+            }
+            catch (Exception ex)
+            {
+                _log.LogDebug(ex, "[PreviewTranscode] upstream proxy fetch failed");
+                try { ctx.Response.StatusCode = 502; } catch { }
+            }
+            finally
+            {
+                try { ctx.Response.OutputStream.Close(); } catch { }
+                try { ctx.Response.Close(); } catch { }
+            }
+        }
+
+        private static bool LooksLikeHls(byte[] buf, int n)
+        {
+            var i = 0;
+            if (n >= 3 && buf[0] == 0xEF && buf[1] == 0xBB && buf[2] == 0xBF) i = 3;
+            while (i < n && buf[i] is 0x09 or 0x0A or 0x0D or 0x20) i++;
+            return n - i >= 7 && buf[i] == (byte)'#' && buf[i + 1] == (byte)'E' && buf[i + 2] == (byte)'X' && buf[i + 3] == (byte)'T';
+        }
+
+        private static string Rewrite(string body, Uri playlist, string prefix)
+        {
+            var sb = new StringBuilder();
+            foreach (var raw in body.Split('\n'))
+            {
+                var line = raw.TrimEnd('\r');
+                if (line.Length == 0) { sb.AppendLine(); continue; }
+                if (line[0] == '#')
+                {
+                    sb.AppendLine(UriAttr.Replace(line, m =>
+                    {
+                        if (!Uri.TryCreate(playlist, m.Groups[1].Value, out var abs)) return m.Value;
+                        return $"URI=\"{prefix}/p?u={Uri.EscapeDataString(abs.AbsoluteUri)}\"";
+                    }));
+                    continue;
+                }
+                if (!Uri.TryCreate(playlist, line, out var dest)) { sb.AppendLine(line); continue; }
+                sb.AppendLine($"{prefix}/p?u={Uri.EscapeDataString(dest.AbsoluteUri)}");
+            }
+            return sb.ToString();
+        }
+
+        public void Dispose()
+        {
+            try { _cts?.Cancel(); } catch { }
+            try { _listener?.Stop(); } catch { }
+            try { _listener?.Close(); } catch { }
+            try { _cts?.Dispose(); } catch { }
+        }
     }
 }
 
