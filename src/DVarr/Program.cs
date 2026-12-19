@@ -100,7 +100,13 @@ builder.Services.AddHttpClient<EventFetcher>()
 builder.Services.AddHttpClient<TheSportsDbClient>()
     .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AutomaticDecompression = System.Net.DecompressionMethods.All });
 // Dedicated client for live-preview upstream: no timeout (a preview is an open-ended live stream).
-builder.Services.AddHttpClient("preview", c => c.Timeout = Timeout.InfiniteTimeSpan);
+// HTTP/1.1: some IPTV CDNs reject HTTP/2 and ffmpeg's TLS fingerprint; this client is the fallback path.
+builder.Services.AddHttpClient("preview", c =>
+{
+    c.Timeout = Timeout.InfiniteTimeSpan;
+    c.DefaultRequestVersion = System.Net.HttpVersion.Version11;
+    c.DefaultVersionPolicy = System.Net.Http.HttpVersionPolicy.RequestVersionOrLower;
+});
 
 builder.Services.AddHttpClient();
 builder.Services.AddHostedService<SchedulerService>();

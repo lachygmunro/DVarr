@@ -377,11 +377,16 @@ public sealed class PreviewTranscodeManager : IAsyncDisposable
                 else { ctx.Response.StatusCode = 404; return; }
 
                 var client = _http.CreateClient("preview");
-                using var req = new HttpRequestMessage(HttpMethod.Get, upstream);
+                using var req = new HttpRequestMessage(HttpMethod.Get, upstream)
+                {
+                    Version = HttpVersion.Version11,
+                    VersionPolicy = HttpVersionPolicy.RequestVersionOrLower,
+                };
                 req.Headers.TryAddWithoutValidation("User-Agent", _ua);
                 using var resp = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
                 if (!resp.IsSuccessStatusCode)
                 {
+                    _log.LogWarning("[PreviewTranscode] provider answered {Status} for {Host}", (int)resp.StatusCode, baseUri.Host);
                     ctx.Response.StatusCode = (int)resp.StatusCode;
                     return;
                 }
@@ -414,7 +419,8 @@ public sealed class PreviewTranscodeManager : IAsyncDisposable
             }
             catch (Exception ex)
             {
-                _log.LogDebug(ex, "[PreviewTranscode] upstream proxy fetch failed");
+                var msg = Regex.Replace(ex.Message, @"https?://\S+", "[url]");
+                _log.LogWarning("[PreviewTranscode] upstream proxy failed ({Type}): {Msg}", ex.GetType().Name, msg);
                 try { ctx.Response.StatusCode = 502; } catch { }
             }
             finally
