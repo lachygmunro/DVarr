@@ -116,9 +116,8 @@ builder.Services.AddHttpClient("preview", c =>
     {
         EnabledSslProtocols = System.Security.Authentication.SslProtocols.Tls12
             | System.Security.Authentication.SslProtocols.Tls13,
-        RemoteCertificateValidationCallback = (_, _, _, errors) =>
-            errors is System.Net.Security.SslPolicyErrors.None
-                or System.Net.Security.SslPolicyErrors.RemoteCertificateNameMismatch,
+        // IPTV CDNs often CNAME to a different cert name and/or use a short-lived chain.
+        RemoteCertificateValidationCallback = static (_, _, _, _) => true,
     },
 });
 

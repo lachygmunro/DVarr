@@ -1,7 +1,9 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net;
+using System.Net.Http;
 using System.Net.Sockets;
+using System.Security.Authentication;
 using System.Text;
 using System.Text.RegularExpressions;
 using DVarr.Data;
@@ -377,13 +379,9 @@ public sealed class PreviewTranscodeManager : IAsyncDisposable
                 else { ctx.Response.StatusCode = 404; return; }
 
                 var client = _http.CreateClient("preview");
-                using var req = new HttpRequestMessage(HttpMethod.Get, upstream)
-                {
-                    Version = HttpVersion.Version11,
-                    VersionPolicy = HttpVersionPolicy.RequestVersionOrLower,
-                };
-                req.Headers.TryAddWithoutValidation("User-Agent", _ua);
-                using var resp = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
+                using var resp = await OpenUpstreamAsync(client, upstream, ct);
+                if (resp.RequestMessage?.RequestUri is { } used)
+                    baseUri = used;
                 if (!resp.IsSuccessStatusCode)
                 {
                     _log.LogWarning("[PreviewTranscode] provider answered {Status} for {Host}", (int)resp.StatusCode, baseUri.Host);
@@ -419,9 +417,7 @@ public sealed class PreviewTranscodeManager : IAsyncDisposable
             }
             catch (Exception ex)
             {
-                var msg = RedactUrl(ex.Message);
-                var inner = ex.InnerException is { } ie ? $"{ie.GetType().Name}: {RedactUrl(ie.Message)}" : "";
-                _log.LogWarning("[PreviewTranscode] upstream proxy failed ({Type}): {Msg} {Inner}", ex.GetType().Name, msg, inner);
+                _log.LogWarning("[PreviewTranscode] upstream proxy failed: {Chain}", Flatten(ex));
                 try { ctx.Response.StatusCode = 502; } catch { }
             }
             finally
@@ -429,6 +425,58 @@ public sealed class PreviewTranscodeManager : IAsyncDisposable
                 try { ctx.Response.OutputStream.Close(); } catch { }
                 try { ctx.Response.Close(); } catch { }
             }
+        }
+
+        private async Task<HttpResponseMessage> OpenUpstreamAsync(HttpClient client, string upstream, CancellationToken ct)
+        {
+            try
+            {
+                return await SendAsync(client, upstream, ct);
+            }
+            catch (Exception ex) when (IsSslFailure(ex) && upstream.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+            {
+                var httpUrl = ToHttp(upstream);
+                _log.LogInformation("[PreviewTranscode] HTTPS handshake failed for {Host}; retrying HTTP", new Uri(upstream).Host);
+                return await SendAsync(client, httpUrl, ct);
+            }
+        }
+
+        private async Task<HttpResponseMessage> SendAsync(HttpClient client, string url, CancellationToken ct)
+        {
+            var req = new HttpRequestMessage(HttpMethod.Get, url)
+            {
+                Version = HttpVersion.Version11,
+                VersionPolicy = HttpVersionPolicy.RequestVersionOrLower,
+            };
+            req.Headers.TryAddWithoutValidation("User-Agent", _ua);
+            return await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
+        }
+
+        private static string ToHttp(string httpsUrl)
+        {
+            var u = new Uri(httpsUrl);
+            var b = new UriBuilder(u) { Scheme = "http" };
+            if (u.IsDefaultPort || u.Port == 443) b.Port = 80;
+            return b.Uri.ToString();
+        }
+
+        private static bool IsSslFailure(Exception ex)
+        {
+            for (var e = ex; e != null; e = e.InnerException)
+            {
+                if (e is AuthenticationException) return true;
+                if (e.Message.Contains("SSL", StringComparison.OrdinalIgnoreCase)) return true;
+                if (e.Message.Contains("TLS", StringComparison.OrdinalIgnoreCase)) return true;
+            }
+            return false;
+        }
+
+        private static string Flatten(Exception ex)
+        {
+            var parts = new List<string>();
+            for (var e = ex; e != null; e = e.InnerException)
+                parts.Add($"{e.GetType().Name}: {RedactUrl(e.Message)}");
+            return string.Join(" => ", parts);
         }
 
         private static string RedactUrl(string s) => Regex.Replace(s, @"https?://\S+", "[url]");
