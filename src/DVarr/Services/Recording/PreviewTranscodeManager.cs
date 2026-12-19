@@ -461,24 +461,7 @@ public sealed class PreviewTranscodeManager : IAsyncDisposable
         {
             if (!Uri.TryCreate(url, UriKind.Absolute, out var dest)) return url;
             if (!Uri.TryCreate(_origin, UriKind.Absolute, out var origin)) return url;
-            if (string.Equals(dest.Host, origin.Host, StringComparison.OrdinalIgnoreCase)) return url;
-            if (!SharesRegistrableDomain(dest.Host, origin.Host)) return url;
-            var b = new UriBuilder(dest) { Host = origin.Host };
-            if (origin.IsDefaultPort || origin.Port is 80 or 443)
-                b.Port = dest.Port is 80 or 443 ? -1 : dest.Port;
-            else
-                b.Port = origin.Port;
-            return b.Uri.ToString();
-        }
-
-        private static bool SharesRegistrableDomain(string a, string b)
-        {
-            static string Root(string h)
-            {
-                var p = h.Split('.', StringSplitOptions.RemoveEmptyEntries);
-                return p.Length < 2 ? h.ToLowerInvariant() : $"{p[^2]}.{p[^1]}".ToLowerInvariant();
-            }
-            return Root(a) == Root(b);
+            return DVarr.Infrastructure.CdnHostRedirectHandler.Align(dest, origin).ToString();
         }
 
         private static string ToHttp(string httpsUrl)

@@ -108,8 +108,10 @@ builder.Services.AddHttpClient("preview", c =>
     c.DefaultRequestVersion = System.Net.HttpVersion.Version11;
     c.DefaultVersionPolicy = System.Net.Http.HttpVersionPolicy.RequestVersionOrLower;
 })
+.AddHttpMessageHandler(() => new DVarr.Infrastructure.CdnHostRedirectHandler())
 .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
 {
+    AllowAutoRedirect = false, // CdnHostRedirectHandler rewrites NXDOMAIN CDN hosts on 3xx
     AutomaticDecompression = System.Net.DecompressionMethods.All,
     ConnectTimeout = TimeSpan.FromSeconds(30),
     SslOptions =
